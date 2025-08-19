@@ -75,7 +75,7 @@ def default_compute_score(data_source, solution_str, ground_truth, extra_info=No
 
             # Assuming prime_code doesn't need the URL
             res = prime_code.compute_score(solution_str, ground_truth, continuous=True)
-    elif data_source in ["hiyouga/geometry3k"]:
+    elif data_source in ["hiyouga/geometry3k", "/home/ma-user/work/haozhe/yiming/data/geo3k"]:
         from . import geo3k
 
         res = geo3k.compute_score(solution_str, ground_truth)

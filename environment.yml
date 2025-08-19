@@ -1,0 +1,8 @@
+name: verl
+channels:
+  - https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/main/
+  - https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/free/
+  - defaults
+dependencies:
+  - python==3.10
+prefix: /home/ma-user/anaconda3/envs/verl

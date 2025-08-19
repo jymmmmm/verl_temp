@@ -198,6 +198,76 @@ def compute_gae_advantage_return(
 
 # NOTE(sgm): this implementation only consider outcome supervision, where the reward is a scalar.
 @register_adv_est(AdvantageEstimator.GRPO)  # or simply: @register_adv_est("grpo")
+# def compute_grpo_outcome_advantage(
+#     token_level_rewards: torch.Tensor,
+#     response_mask: torch.Tensor,
+#     index: np.ndarray,
+#     epsilon: float = 1e-6,
+#     norm_adv_by_std_in_grpo: str = True,
+# ):
+#     """
+#     Compute advantage for GRPO, operating only on Outcome reward
+#     (with only one scalar reward for each response).
+
+#     Args:
+#         token_level_rewards: `(torch.Tensor)`
+#             shape is (bs, response_length)
+#         response_mask: `(torch.Tensor)`
+#             shape is (bs, response_length)
+#         norm_adv_by_std_in_grpo: (bool)
+#             whether to scale the GRPO advantage.
+#             If True, the advantage is scaled by the std, as in the original GRPO.
+#             If False, the advantage is not scaled, as in Dr.GRPO (https://arxiv.org/abs/2503.20783).
+
+#     Returns:
+#         advantages: `(torch.Tensor)`
+#             shape is (bs, response_length)
+#         Returns: `(torch.Tensor)`
+#             shape is (bs, response_length)
+#     """
+#     scores = token_level_rewards.sum(dim=-1)
+
+#     id2score = defaultdict(list)
+#     id2mean = {}
+#     id2std = {}
+#     print(f"\n=== GRPO ADVANTAGE COMPUTATION ===")
+#     print(f"Token rewards shape: {token_level_rewards.shape}")
+#     print(f"Token rewards stats: mean={token_level_rewards.mean():.6f}, std={token_level_rewards.std():.6f}")
+
+#     with torch.no_grad():
+#         bsz = scores.shape[0]
+#         for i in range(bsz):
+#             id2score[index[i]].append(scores[i])
+#         for idx in id2score:
+#             if len(id2score[idx]) == 1:
+#                 id2mean[idx] = torch.tensor(0.0)
+#                 id2std[idx] = torch.tensor(1.0)
+#             elif len(id2score[idx]) > 1:
+#                 id2mean[idx] = torch.mean(torch.tensor(id2score[idx]))
+#                 id2std[idx] = torch.std(torch.tensor([id2score[idx]]))
+#             else:
+#                 raise ValueError(f"no score in prompt index: {idx}")
+#         for i in range(bsz):
+#             if norm_adv_by_std_in_grpo:
+#                 scores[i] = (scores[i] - id2mean[index[i]]) / (id2std[index[i]] + epsilon)
+#             else:
+#                 scores[i] = scores[i] - id2mean[index[i]]
+#         scores = scores.unsqueeze(-1) * response_mask
+#     print(f"Computed advantages shape: {advantages.shape}")
+#     print(f"Advantages stats: mean={advantages.mean():.6f}, std={advantages.std():.6f}")
+    
+#     # 检查group内的advantage分布
+#     if len(set(index)) > 1:  # 如果有多个group
+#         unique_indices = list(set(index))
+#         for idx in unique_indices[:3]:  # 只打印前3个group
+#             mask = [i == idx for i in index]
+#             group_advantages = advantages[mask]
+#             print(f"Group {idx}: adv_mean={group_advantages.mean():.6f}, adv_std={group_advantages.std():.6f}")
+    
+
+#     return scores, scores
+
+@register_adv_est(AdvantageEstimator.GRPO)  # or simply: @register_adv_est("grpo")
 def compute_grpo_outcome_advantage(
     token_level_rewards: torch.Tensor,
     response_mask: torch.Tensor,
@@ -208,7 +278,6 @@ def compute_grpo_outcome_advantage(
     """
     Compute advantage for GRPO, operating only on Outcome reward
     (with only one scalar reward for each response).
-
     Args:
         token_level_rewards: `(torch.Tensor)`
             shape is (bs, response_length)
@@ -218,40 +287,134 @@ def compute_grpo_outcome_advantage(
             whether to scale the GRPO advantage.
             If True, the advantage is scaled by the std, as in the original GRPO.
             If False, the advantage is not scaled, as in Dr.GRPO (https://arxiv.org/abs/2503.20783).
-
     Returns:
         advantages: `(torch.Tensor)`
             shape is (bs, response_length)
         Returns: `(torch.Tensor)`
             shape is (bs, response_length)
     """
+    # 🟢 非侵入式调试：输入数据检查
+    print(f"\n=== GRPO ADVANTAGE COMPUTATION ===")
+    print(f"Token rewards shape: {token_level_rewards.shape}")
+    print(f"Token rewards stats: mean={token_level_rewards.mean():.6f}, std={token_level_rewards.std():.6f}")
+    print(f"Response mask shape: {response_mask.shape}")
+    print(f"Response mask sum: {response_mask.sum().item()}")
+    print(f"Index array length: {len(index)}")
+    print(f"Unique indices: {list(set(index))}")
+    print(f"Norm by std: {norm_adv_by_std_in_grpo}")
+    
+    # 原始代码开始 - 保持不变
     scores = token_level_rewards.sum(dim=-1)
-
     id2score = defaultdict(list)
     id2mean = {}
     id2std = {}
-
+    
+    # 🟢 非侵入式调试：检查scores计算结果
+    print(f"Computed scores shape: {scores.shape}")
+    print(f"Scores stats: mean={scores.mean():.6f}, std={scores.std():.6f}")
+    print(f"Scores range: [{scores.min():.6f}, {scores.max():.6f}]")
+    
     with torch.no_grad():
         bsz = scores.shape[0]
         for i in range(bsz):
             id2score[index[i]].append(scores[i])
+        
+        # 🟢 非侵入式调试：检查每个group的scores分布
+        print(f"\n📊 GROUP SCORES ANALYSIS:")
+        for idx in id2score:
+            group_scores = id2score[idx]
+            if len(group_scores) > 0:
+                group_tensor = torch.tensor(group_scores)
+                print(f"  Group {idx}: size={len(group_scores)}")
+                print(f"    Scores: {[f'{s.item():.3f}' for s in group_tensor]}")
+                print(f"    Range: [{group_tensor.min():.6f}, {group_tensor.max():.6f}]")
+        
         for idx in id2score:
             if len(id2score[idx]) == 1:
                 id2mean[idx] = torch.tensor(0.0)
                 id2std[idx] = torch.tensor(1.0)
+                # 🟢 非侵入式调试：单样本group
+                print(f"  Group {idx}: SINGLE SAMPLE - mean=0.0, std=1.0")
             elif len(id2score[idx]) > 1:
                 id2mean[idx] = torch.mean(torch.tensor(id2score[idx]))
-                id2std[idx] = torch.std(torch.tensor([id2score[idx]]))
+                id2std[idx] = torch.std(torch.tensor(id2score[idx]))  # 修复：去掉多余的list包装
+                # 🟢 非侵入式调试：多样本group
+                print(f"  Group {idx}: MULTI SAMPLE - mean={id2mean[idx]:.6f}, std={id2std[idx]:.6f}")
             else:
                 raise ValueError(f"no score in prompt index: {idx}")
+        
+        # 🟢 非侵入式调试：检查标准化前的状态
+        print(f"\n🔧 PRE-NORMALIZATION CHECK:")
+        for idx in id2score:
+            print(f"  Group {idx}: will subtract {id2mean[idx]:.6f}")
+            if norm_adv_by_std_in_grpo:
+                print(f"    Will divide by {id2std[idx]:.6f} + {epsilon}")
+                if id2std[idx] < epsilon * 10:
+                    print(f"    ⚠️  Small std may cause numerical issues!")
+        
         for i in range(bsz):
             if norm_adv_by_std_in_grpo:
                 scores[i] = (scores[i] - id2mean[index[i]]) / (id2std[index[i]] + epsilon)
             else:
                 scores[i] = scores[i] - id2mean[index[i]]
+        
+        # 🟢 非侵入式调试：检查标准化后的scores
+        print(f"\n📈 POST-NORMALIZATION SCORES:")
+        print(f"Normalized scores stats: mean={scores.mean():.6f}, std={scores.std():.6f}")
+        print(f"Normalized scores range: [{scores.min():.6f}, {scores.max():.6f}]")
+        
+        # 检查异常值
+        if scores.abs().max() > 20:
+            print(f"  ⚠️  WARNING: Very large normalized scores! Max: {scores.abs().max():.6f}")
+        if torch.isnan(scores).any():
+            print(f"  ❌ ERROR: NaN values in normalized scores!")
+        if torch.isinf(scores).any():
+            print(f"  ❌ ERROR: Inf values in normalized scores!")
+        
         scores = scores.unsqueeze(-1) * response_mask
+    
+    # 🟢 非侵入式调试：最终结果检查 - 使用正确的变量名
+    print(f"\n📋 FINAL RESULTS:")
+    print(f"Final advantages shape: {scores.shape}")
+    print(f"Final advantages stats: mean={scores.mean():.6f}, std={scores.std():.6f}")
+    print(f"Final advantages range: [{scores.min():.6f}, {scores.max():.6f}]")
+    
+    # 检查group内的advantage分布 - 使用正确的变量名
+    if len(set(index)) > 1:  # 如果有多个group
+        print(f"\n🔍 GROUP-WISE FINAL ADVANTAGE ANALYSIS:")
+        unique_indices = list(set(index))
+        for idx in unique_indices[:3]:  # 只打印前3个group
+            mask = [i == idx for i in index]
+            if any(mask):
+                group_advantages = scores[mask]  # 使用scores而不是advantages
+                # 只看非零的advantages
+                group_valid = group_advantages[group_advantages != 0]
+                if len(group_valid) > 0:
+                    print(f"  Group {idx}: adv_mean={group_valid.mean():.6f}, adv_std={group_valid.std():.6f}")
+                    print(f"    Valid tokens: {len(group_valid)}/{group_advantages.numel()}")
+        
+        if len(unique_indices) > 3:
+            print(f"  ... and {len(unique_indices) - 3} more groups")
+    
+    # 🟢 非侵入式调试：数值稳定性检查
+    print(f"\n🔧 NUMERICAL STABILITY SUMMARY:")
+    print(f"  Epsilon used: {epsilon}")
+    if id2std:
+        min_std = min(v.item() for v in id2std.values())
+        max_std = max(v.item() for v in id2std.values())
+        print(f"  Std range across groups: [{min_std:.6f}, {max_std:.6f}]")
+        
+        small_std_count = sum(1 for v in id2std.values() if v.item() < epsilon * 10)
+        if small_std_count > 0:
+            print(f"  ⚠️  {small_std_count} groups with potentially problematic small std")
+    
+    print(f"{'='*50}\n")
+    
+    return scores, scores  # 保持原始返回格式
 
-    return scores, scores
+
+
+
 
 
 @register_adv_est(AdvantageEstimator.GRPO_PASSK)  # or simply: @register_adv_est("grpo_passk")

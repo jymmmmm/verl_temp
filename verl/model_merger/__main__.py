@@ -38,8 +38,11 @@ https://verl.readthedocs.io/en/latest/advance/checkpoint.html#convert-fsdp-and-m
 
 from .base_model_merger import generate_config_from_args, parse_args
 from .fsdp_model_merger import FSDPModelMerger
-from .megatron_model_merger import MegatronModelMerger
-
+try:
+    from .megatron_model_merger import MegatronModelMerger
+except ImportError:
+    print("Warning: Megatron not installed, Megatron backend will not be available")
+    MegatronModelMerger = None
 
 def main():
     args = parse_args()

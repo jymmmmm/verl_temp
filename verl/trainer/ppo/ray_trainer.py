@@ -580,8 +580,6 @@ class RayPPOTrainer:
         if generations_to_log == 0:
             return
 
-        import numpy as np
-
         # Create tuples of (input, output, score) and sort by input text
         samples = list(zip(inputs, outputs, scores))
         samples.sort(key=lambda x: x[0])  # Sort by input text
@@ -1099,6 +1097,13 @@ class RayPPOTrainer:
                             metrics.update(kl_metrics)
                         else:
                             batch.batch["token_level_rewards"] = batch.batch["token_level_scores"]
+                        
+                        print(f"\n=== STEP {self.global_steps} REWARD DEBUG ===")
+                        rewards = batch.batch['token_level_rewards']
+                        print(f"Reward shape: {rewards.shape}")
+                        print(f"Reward stats - mean: {rewards.mean():.6f}, std: {rewards.std():.6f}")
+                        print(f"Reward range: [{rewards.min():.6f}, {rewards.max():.6f}]")
+            
 
                         # compute advantages, executed on the driver process
 
@@ -1114,6 +1119,13 @@ class RayPPOTrainer:
                             multi_turn=self.config.actor_rollout_ref.rollout.multi_turn.enable,
                             config=self.config.algorithm,
                         )
+                        advantages = batch.batch['advantages']
+                        print(f"Advantage shape: {advantages.shape}")
+                        print(f"Advantage stats - mean: {advantages.mean():.6f}, std: {advantages.std():.6f}")
+                        print(f"Advantage range: [{advantages.min():.6f}, {advantages.max():.6f}]")
+                        if advantages.abs().max() > 10:
+                            print(f"⚠️  WARNING: Large advantages detected! Max: {advantages.abs().max():.6f}")
+            
 
                     # update critic
                     if self.use_critic:
@@ -1129,6 +1141,7 @@ class RayPPOTrainer:
                             batch.meta_info["multi_turn"] = self.config.actor_rollout_ref.rollout.multi_turn.enable
                             actor_output = self.actor_rollout_wg.update_actor(batch)
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
+                        print(f"Actor metrics: {actor_output_metrics}")
                         metrics.update(actor_output_metrics)
 
                     # Log rollout generations if enabled

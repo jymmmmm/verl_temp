@@ -19,7 +19,7 @@ import logging
 import os
 import re
 from collections import defaultdict
-from typing import List, Optional, Union
+from typing import Optional
 
 import datasets
 import numpy as np
@@ -43,7 +43,7 @@ def collate_fn(data_list: list[dict]) -> dict:
 
     Returns:
         Dict where tensor entries are stacked into a torch.Tensor of shape
-        (batch_size, *dims) and non-tensor entries are converted to
+        (batch_size, \*dims) and non-tensor entries are converted to
         np.ndarray of dtype object with shape (batch_size,).
     """
     tensors = defaultdict(list)
@@ -73,6 +73,8 @@ class RLHFDataset(Dataset):
     - Reads into a HuggingFace Dataset and tokenizes prompts.
     - Optionally handles images/videos via a ProcessorMixin.
     - Filters prompts over a max length.
+    - Filters images with dimensions smaller than min_image_size.
+    - Supports test mode for faster processing.
     - Supports resuming from checkpoints.
 
     Args:
@@ -84,12 +86,12 @@ class RLHFDataset(Dataset):
 
     def __init__(
         self,
-        data_files: Union[str, List[str]],
+        data_files: str | list[str],
         tokenizer: PreTrainedTokenizer,
         config: DictConfig,
         processor: Optional[ProcessorMixin] = None,
     ):
-        if not isinstance(data_files, (List, ListConfig)):
+        if not isinstance(data_files, list | ListConfig):
             data_files = [data_files]
 
         self.data_files = copy.deepcopy(data_files)
@@ -107,19 +109,21 @@ class RLHFDataset(Dataset):
         self.return_full_prompt = config.get("return_full_prompt", False)
         self.truncation = config.get("truncation", "error")
         self.filter_overlong_prompts = config.get("filter_overlong_prompts", True)
+        
+        # New configurations for image filtering and test mode
+        self.min_image_size = config.get("min_image_size", 28)
+        self.filter_small_images = config.get("filter_small_images", True)
+        self.test_mode = config.get("test_mode", False)
+        self.test_mode_size = config.get("test_mode_size", 2000)
 
-        self.num_workers = config.get("filter_overlong_prompts_workers", max(1, os.cpu_count() // 4))
+        self.num_workers = config.get("filter_overlong_prompts_workers", max(1, os.cpu_count() // 2))
         self.num_workers = min(self.num_workers, os.cpu_count())
         self.use_shm = config.get("use_shm", False)
         self.chat_template_func = config.get("chat_template_func", None)
         self.need_tools_kwargs = config.get("need_tools_kwargs", False)
         self.filter_prompts = config.get("filter_prompts", True)
         self.serialize_dataset = False
-        self.processor_type = self.processor.image_processor.__class__.__name__ if self.processor is not None else None
-        if self.processor_type == "MiniCPMVImageProcessor":
-            from verl.utils.dataset.vision_utils import init_minicpmo_config
-
-            self.minicpmo_config = init_minicpmo_config(self.processor, config)
+        self.return_multi_modal_inputs = config.get("return_multi_modal_inputs", True)
 
         self._download()
         self._read_files_and_tokenize()
@@ -141,6 +145,68 @@ class RLHFDataset(Dataset):
 
         print(f"dataset len: {len(self.dataframe)}")
 
+        # Apply test mode first if enabled
+        if self.test_mode:
+            original_size = len(self.dataframe)
+            self.dataframe = self.dataframe.select(range(min(self.test_mode_size, original_size)))
+            print(f"test mode enabled: using {len(self.dataframe)} samples out of {original_size}")
+
+        # Filter small images first, then long prompts
+        if self.filter_small_images and self.processor is not None:
+            self.dataframe = self.maybe_filter_out_small_images(self.dataframe)
+        
+        self.dataframe = self.maybe_filter_out_long_prompts(self.dataframe)
+
+    def _check_image_size(self, image_data):
+        """Check if image dimensions are larger than min_image_size"""
+        try:
+            from verl.utils.dataset.vision_utils import process_image
+            from PIL import Image
+            
+            # Process the image to get PIL Image object
+            pil_image = process_image(image_data)
+            if isinstance(pil_image, Image.Image):
+                width, height = pil_image.size
+                return width >= self.min_image_size and height >= self.min_image_size
+            return True  # If we can't check, assume it's valid
+        except Exception as e:
+            logger.warning(f"Error checking image size: {e}")
+            return False  # If there's an error processing the image, filter it out
+
+    def maybe_filter_out_small_images(self, dataframe: datasets.Dataset):
+        """Filter out samples with images smaller than min_image_size"""
+        if not self.filter_small_images or self.image_key not in dataframe.column_names:
+            return dataframe
+        
+        def has_valid_images(doc) -> bool:
+            if self.image_key not in doc or not doc[self.image_key]:
+                return True  # No images, so it's valid
+            
+            try:
+                images = doc[self.image_key]
+                if not isinstance(images, list):
+                    images = [images]
+                
+                for image in images:
+                    if not self._check_image_size(image):
+                        return False
+                return True
+            except Exception as e:
+                logger.warning(f"Error filtering image sample: {e}")
+                return False
+
+        original_len = len(dataframe)
+        dataframe = dataframe.filter(
+            has_valid_images,
+            num_proc=self.num_workers,
+            desc=f"Filtering images smaller than {self.min_image_size}x{self.min_image_size}",
+        )
+        
+        filtered_len = len(dataframe)
+        print(f"filtered out {original_len - filtered_len} samples with small images, remaining: {filtered_len}")
+        return dataframe
+
+    def maybe_filter_out_long_prompts(self, dataframe: datasets.Dataset = None):
         # filter out too long prompts
         if self.filter_overlong_prompts:
             tokenizer = self.tokenizer
@@ -153,25 +219,38 @@ class RLHFDataset(Dataset):
                 from verl.utils.dataset.vision_utils import process_image, process_video
 
                 def doc2len(doc) -> int:
-                    messages = self._build_messages(doc)
-                    raw_prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
-                    images = [process_image(image) for image in messages.pop(image_key)] if image_key in messages else None
-                    videos = [process_video(video) for video in messages.pop(video_key)] if video_key in messages else None
+                    try:
+                        messages = self._build_messages(doc.copy())  # Use copy to avoid modifying original
+                        raw_prompt = self.processor.apply_chat_template(
+                            messages, add_generation_prompt=True, tokenize=False
+                        )
+                        images = [process_image(image) for image in doc[image_key]] if image_key in doc and doc[image_key] else None
+                        videos = [process_video(video) for video in doc[video_key]] if video_key in doc and doc[video_key] else None
 
-                    return len(processor(text=[raw_prompt], images=images, videos=videos)["input_ids"][0])
+                        return len(processor(text=[raw_prompt], images=images, videos=videos)["input_ids"][0])
+                    except Exception as e:
+                        logger.warning(f"Error computing prompt length: {e}")
+                        return self.max_prompt_length + 1  # Filter out problematic samples
 
             else:
 
                 def doc2len(doc) -> int:
-                    return len(tokenizer.apply_chat_template(doc[prompt_key], add_generation_prompt=True))
+                    try:
+                        return len(tokenizer.apply_chat_template(doc[prompt_key], add_generation_prompt=True))
+                    except Exception as e:
+                        logger.warning(f"Error computing prompt length: {e}")
+                        return self.max_prompt_length + 1  # Filter out problematic samples
 
-            self.dataframe = self.dataframe.filter(
+            original_len = len(dataframe)
+            dataframe = dataframe.filter(
                 lambda doc: doc2len(doc) <= self.max_prompt_length,
                 num_proc=self.num_workers,
                 desc=f"Filtering prompts longer than {self.max_prompt_length} tokens",
             )
 
-            print(f"filter dataset len: {len(self.dataframe)}")
+            filtered_len = len(dataframe)
+            print(f"filtered out {original_len - filtered_len} samples with long prompts, remaining: {filtered_len}")
+        return dataframe
 
     def resume_dataset_state(self):
         self.serialize_dataset = not hasattr(self, "original_data_files")
@@ -187,9 +266,6 @@ class RLHFDataset(Dataset):
 
     def _build_messages(self, example: dict):
         messages: list = example.pop(self.prompt_key)
-
-        if self.processor_type == "MiniCPMVImageProcessor":
-            return messages
 
         if self.image_key in example or self.video_key in example:
             for message in messages:
@@ -220,25 +296,26 @@ class RLHFDataset(Dataset):
         if self.processor is not None:
             from verl.utils.dataset.vision_utils import process_image, process_video
 
-            if self.processor_type == "MiniCPMVImageProcessor":
-                from verl.utils.dataset.vision_utils import process_minicpmo_data
+            raw_prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
+            multi_modal_data = {}
 
-                model_inputs, multi_modal_data, raw_prompt = process_minicpmo_data(row_dict, messages, self.tokenizer, self.minicpmo_config, self.image_key, self.max_prompt_length, self.truncation, logger)
-            else:
-                raw_prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
-                multi_modal_data = {}
+            images = None
+            if self.image_key in row_dict and row_dict.get(self.image_key, None) is not None:
+                images = [process_image(image) for image in row_dict.pop(self.image_key)]
 
-                images = None
-                if self.image_key in row_dict:
-                    images = [process_image(image) for image in row_dict.pop(self.image_key)]
-                    multi_modal_data["image"] = images
+                # due to the image key is "image" instead of "images" in vllm, we need to use "image" here
+                # link: https://github.com/vllm-project/vllm/blob/3c545c0c3b98ee642373a308197d750d0e449403/vllm/multimodal/parse.py#L205
+                multi_modal_data["image"] = images
 
-                videos = None
-                if self.video_key in row_dict:
-                    videos = [process_video(video) for video in row_dict.pop(self.video_key)]
-                    multi_modal_data["video"] = [video.numpy() for video in videos]
+            videos = None
+            if self.video_key in row_dict and row_dict.get(self.video_key, None) is not None:
+                videos = [process_video(video) for video in row_dict.pop(self.video_key)]
 
-                model_inputs = self.processor(text=[raw_prompt], images=images, videos=videos, return_tensors="pt")
+                # due to the video key is "video" instead of "videos" in vllm, we need to use "video" here
+                # link: https://github.com/vllm-project/vllm/blob/3c545c0c3b98ee642373a308197d750d0e449403/vllm/multimodal/parse.py#L205
+                multi_modal_data["video"] = [video.numpy() for video in videos]
+
+            model_inputs = self.processor(text=[raw_prompt], images=images, videos=videos, return_tensors="pt")
 
             input_ids = model_inputs.pop("input_ids")
             attention_mask = model_inputs.pop("attention_mask")
@@ -248,10 +325,14 @@ class RLHFDataset(Dataset):
 
             # There's a trap here, multi_modal_inputs has to be a dict, not BatchFeature
             row_dict["multi_modal_data"] = multi_modal_data
-            row_dict["multi_modal_inputs"] = dict(model_inputs)
 
-            # second_per_grid_ts isn't used for training, just for mrope
-            row_dict["multi_modal_inputs"].pop("second_per_grid_ts", None)
+            # We will do batch.union() in the trainer,
+            # so we cannot have "multi_modal_inputs" in row_dict if rollout generates new multi_modal_inputs
+            if self.return_multi_modal_inputs:
+                row_dict["multi_modal_inputs"] = dict(model_inputs)
+
+                # second_per_grid_ts isn't used for training, just for mrope
+                row_dict["multi_modal_inputs"].pop("second_per_grid_ts", None)
 
         else:
             raw_prompt = self.tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
@@ -259,40 +340,35 @@ class RLHFDataset(Dataset):
             input_ids = model_inputs.pop("input_ids")
             attention_mask = model_inputs.pop("attention_mask")
 
-        if not self.processor_type == "MiniCPMVImageProcessor":
-            input_ids, attention_mask = verl_F.postprocess_data(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                max_length=self.max_prompt_length,
-                pad_token_id=self.tokenizer.pad_token_id,
-                left_pad=True,
-                truncation=self.truncation,
-            )
+        input_ids, attention_mask = verl_F.postprocess_data(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            max_length=self.max_prompt_length,
+            pad_token_id=self.tokenizer.pad_token_id,
+            left_pad=True,
+            truncation=self.truncation,
+        )
 
-            if self.processor is not None and "Qwen2VLImageProcessor" in self.processor.image_processor.__class__.__name__:
-                from verl.models.transformers.qwen2_vl import get_rope_index
+        if self.processor is not None and "Qwen2VLImageProcessor" in self.processor.image_processor.__class__.__name__:
+            from verl.models.transformers.qwen2_vl import get_rope_index
 
-                position_ids = [
-                    get_rope_index(
-                        self.processor,
-                        input_ids=input_ids[0],
-                        image_grid_thw=model_inputs.get("image_grid_thw"),
-                        video_grid_thw=model_inputs.get("video_grid_thw"),
-                        second_per_grid_ts=model_inputs.get("second_per_grid_ts"),
-                        attention_mask=attention_mask[0],
-                    )
-                ]  # (1, 3, seq_len)
+            position_ids = [
+                get_rope_index(
+                    self.processor,
+                    input_ids=input_ids[0],
+                    image_grid_thw=model_inputs.get("image_grid_thw"),
+                    video_grid_thw=model_inputs.get("video_grid_thw"),
+                    second_per_grid_ts=model_inputs.get("second_per_grid_ts"),
+                    attention_mask=attention_mask[0],
+                )
+            ]  # (1, 3, seq_len)
 
-            else:
-                position_ids = compute_position_id_with_mask(attention_mask)
-
-            row_dict["input_ids"] = input_ids[0]
-            row_dict["attention_mask"] = attention_mask[0]
-            row_dict["position_ids"] = position_ids[0]
         else:
-            row_dict["input_ids"] = input_ids
-            row_dict["attention_mask"] = attention_mask
-            row_dict["position_ids"] = position_ids
+            position_ids = compute_position_id_with_mask(attention_mask)
+
+        row_dict["input_ids"] = input_ids[0]
+        row_dict["attention_mask"] = attention_mask[0]
+        row_dict["position_ids"] = position_ids[0]
 
         raw_prompt_ids = self.tokenizer.encode(raw_prompt, add_special_tokens=False)
         if len(raw_prompt_ids) > self.max_prompt_length:
