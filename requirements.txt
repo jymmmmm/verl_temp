@@ -5,7 +5,7 @@ aiohttp-cors==0.8.1
 aiosignal==1.4.0
 airportsdata==20250622
 annotated-types==0.7.0
-antlr4-python3-runtime==4.9.3
+antlr4-python3-runtime==4.13.2
 anyio==4.9.0
 astor==0.8.1
 asttokens==3.0.0
